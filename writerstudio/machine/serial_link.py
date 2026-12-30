@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import socket
 import threading
 import time
 from collections import deque
@@ -39,6 +40,7 @@ from .config import (
 )
 from .profile import MachineProfile
 
+_TCP_PREFIX = "tcp://"        # 网络串口桥地址前缀；其余端口名按本地串口处理
 RX_BUFFER_SIZE = 128          # GRBL 默认接收缓冲字节数
 STATUS_POLL_INTERVAL = 0.2    # 状态轮询间隔（秒），对齐 GRBL 上游推荐的 ≤ 5 Hz 上限
 ACTIVE_STATUS_POLL_INTERVAL = 0.2  # 运行中/暂停排空期同样限频 ≤ 5 Hz，避免高频 ? 拥塞固件/串口
@@ -331,6 +333,58 @@ class SerialBackend(Protocol):
     def close(self) -> None: ...
 
 
+class TcpBackend:
+    """网络串口桥后端：把远端串口服务器的连接包装成 :class:`SerialBackend`。
+
+    用于 ESP32 一类的 Wi-Fi 串口桥。读线程以毫秒级轮询 ``in_waiting``，
+    因此 socket 常驻非阻塞；``write`` 临时切回阻塞，保证整行一次写完。
+    """
+
+    def __init__(self, address: str) -> None:
+        host, sep, port = address.rpartition(":")
+        if not sep or not host or not port.isdigit():
+            raise ValueError(
+                trf("网络地址格式应为 主机:端口，实际为 {v0}", v0=address))
+        self._sock = socket.create_connection((host, int(port)), timeout=5.0)
+        self._sock.setblocking(False)
+        self._buf = bytearray()
+
+    def write(self, data: bytes) -> int:
+        self._sock.setblocking(True)
+        try:
+            self._sock.sendall(data)
+        finally:
+            self._sock.setblocking(False)
+        return len(data)
+
+    def read(self, size: int = 1) -> bytes:
+        self._fill()
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    @property
+    def in_waiting(self) -> int:
+        self._fill()
+        return len(self._buf)
+
+    def _fill(self) -> None:
+        """非阻塞取一次数据进缓冲；对端关闭时抛 ConnectionError。"""
+        try:
+            chunk = self._sock.recv(4096)
+        except (BlockingIOError, TimeoutError):
+            return
+        if not chunk:
+            raise ConnectionError(tr("网络连接已被远端关闭"))
+        self._buf.extend(chunk)
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
 def apply_serial_params(backend: object, dtr: Optional[bool] = None,
                         rts: Optional[bool] = None) -> None:
     """连接后设置 DTR/RTS 电平（若后端支持）。
@@ -446,11 +500,14 @@ class GrblLink:
         self._set_state(State.CONNECTING)
         try:
             if backend is None:
-                # write_timeout 必须设：USB 串口假死时 write 会无限阻塞，
-                # 把界面线程一起卡成「未响应」
-                import serial
-                backend = serial.Serial(port, baudrate,
-                                        timeout=0.05, write_timeout=1.0)
+                if port.startswith(_TCP_PREFIX):
+                    backend = TcpBackend(port[len(_TCP_PREFIX):])
+                else:
+                    # write_timeout 必须设：USB 串口假死时 write 会无限阻塞，
+                    # 把界面线程一起卡成「未响应」
+                    import serial
+                    backend = serial.Serial(port, baudrate,
+                                            timeout=0.05, write_timeout=1.0)
             apply_serial_params(backend, dtr=dtr, rts=rts)
         except Exception:
             # 打开失败（占用/权限等）：不能把状态留在「连接中」

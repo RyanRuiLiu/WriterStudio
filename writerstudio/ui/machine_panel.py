@@ -58,6 +58,8 @@ from .style import (FIELD_HEIGHT, MarqueeLabel, block_signals, set_role,
                     spin, unify_inputs)
 
 _BAUD_RATES = [115200, 250000, 57600, 38400, 19200, 9600]
+_TCP_ITEM = "tcp"           # 端口下拉框中的网络项标识
+_NET_KEY = "net/address"    # QSettings 中保存的网络地址
 
 
 class _AdaptiveStackedWidget(QStackedWidget):
@@ -259,7 +261,15 @@ class MachinePanel(QWidget):
         self._style_refresh_button()
         row.addWidget(self.port_combo, 1)
         row.addWidget(refresh, 0)
+        self.port_combo.currentIndexChanged.connect(self._sync_net_edit)
         cf.addRow(tr("串口"), row)
+
+        self.net_edit = QLineEdit()
+        self.net_edit.setPlaceholderText(tr("主机:端口，如 192.168.1.20:23"))
+        self.net_edit.setEnabled(False)
+        self.net_edit.setText(
+            str(QSettings("writerstudio", "machine").value(_NET_KEY, "") or ""))
+        cf.addRow(tr("网络"), self.net_edit)
 
         self.baud_combo = QComboBox()
         for b in _BAUD_RATES:
@@ -844,8 +854,13 @@ class MachinePanel(QWidget):
         self._clear_cp_btn.setFixedSize(FIELD_HEIGHT, FIELD_HEIGHT)
 
     # --------------------------------------------------------------- 端口
+    def _sync_net_edit(self) -> None:
+        self.net_edit.setEnabled(self.port_combo.currentData() == _TCP_ITEM)
+
     def _refresh_ports(self) -> None:
+        prev = self.port_combo.currentData()
         self.port_combo.clear()
+        self.port_combo.addItem(tr("网络 (TCP)"), _TCP_ITEM)
         ports = list_ports()
         real = [(d, s) for d, s in ports if not d.startswith("/dev/ttyS")]
         if not real:
@@ -855,6 +870,11 @@ class MachinePanel(QWidget):
             self.port_combo.setToolTip("")
         for dev, desc in real:
             self.port_combo.addItem(trf('{v0} — {v1}', v0=dev, v1=desc), dev)
+        # 刷新后恢复原选择；无原选择时优先串口，仅无串口时停留在网络项
+        idx = self.port_combo.findData(prev) if prev else -1
+        if idx < 0:
+            idx = 1 if real else 0
+        self.port_combo.setCurrentIndex(idx)
 
     # --------------------------------------------------------------- 连接
     def _toggle_connect(self) -> None:
@@ -866,6 +886,13 @@ class MachinePanel(QWidget):
             port = self.port_combo.currentData()
             if not port:
                 return
+            if port == _TCP_ITEM:
+                addr = self.net_edit.text().strip()
+                if not addr:
+                    self.state_label.setText(tr("请填写网络地址"))
+                    return
+                QSettings("writerstudio", "machine").setValue(_NET_KEY, addr)
+                port = f"tcp://{addr}"
             baud = int(self.baud_combo.currentText())
             try:
                 self.link.connect(port, baud,

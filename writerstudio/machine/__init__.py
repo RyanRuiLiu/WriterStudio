@@ -34,7 +34,7 @@ from .profile import (
     peak_speed,
     suggested_feed,
 )
-from .serial_link import FakeSerial, GrblLink, LinkEvent, State, list_ports
+from .serial_link import FakeSerial, GrblLink, LinkEvent, State, TcpBackend, list_ports
 from .start_point import (
     MODE_CANVAS,
     MODE_CURRENT,
